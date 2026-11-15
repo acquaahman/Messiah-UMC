@@ -131,13 +131,39 @@ async function bulkUpdate(event) {
   return json(200,{success:true,updated:changed.length,skipped:ids.length-changed.length});
 }
 
+// Separate, location-only bulk operation with optimistic checks against stale names.
+async function bulkLocations(event) {
+  let body; try { body=JSON.parse(event.body||'{}'); } catch { return json(400,{success:false,message:'Invalid JSON.'}); }
+  const changes=body.changes;
+  if(!Array.isArray(changes)||!changes.length||changes.length>75) return json(400,{success:false,message:'Provide 1–75 location changes.'});
+  const ids=new Set(),codes=new Set();
+  for(const c of changes){
+    if(!c||typeof c.id!=='string'||!/^[0-9a-f-]{36}$/i.test(c.id)||typeof c.tag_code!=='string'||!/^MUMC-\d{3,}$/.test(c.tag_code)||typeof c.location!=='string'||!c.location.trim()||c.location.length>120||typeof c.expected_location!=='string'||ids.has(c.id)||codes.has(c.tag_code))return json(400,{success:false,message:'Invalid or duplicate location assignment.'});
+    ids.add(c.id);codes.add(c.tag_code);
+  }
+  const res=await sb(`nfc_tags?id=in.(${[...ids].join(',')})&select=id,tag_code,location`);
+  if(!res.ok)return json(500,{success:false,message:'Unable to verify current locations.'});
+  const rows=await res.json();if(rows.length!==changes.length)return json(409,{success:false,message:'Some selected discs are missing. Refresh before retrying.'});
+  const current=new Map(rows.map(r=>[r.id,r]));
+  for(const c of changes){const r=current.get(c.id);if(!r||r.tag_code!==c.tag_code||r.location!==c.expected_location)return json(409,{success:false,message:`Location changed since preview for ${c.tag_code}. Refresh and review.`});}
+  let updated=0;
+  for(const c of changes){
+    const path=`nfc_tags?id=eq.${encodeURIComponent(c.id)}&location=eq.${encodeURIComponent(c.expected_location)}`;
+    const patch=await sb(path,{method:'PATCH',headers:{'Content-Type':'application/json',Prefer:'return=representation'},body:JSON.stringify({location:c.location.trim()})});
+    if(!patch.ok){console.error('Bulk location update failed:',c.tag_code,patch.status,await patch.text());return json(500,{success:false,message:`Updated ${updated} disc(s), then failed at ${c.tag_code}. Refresh and inspect before retrying.`,updated});}
+    const result=await patch.json();if(result.length!==1)return json(409,{success:false,message:`Updated ${updated} disc(s), then detected a concurrent change at ${c.tag_code}. Refresh and inspect.`,updated});
+    updated++;
+  }
+  return json(200,{success:true,updated,skipped:0});
+}
+
 exports.handler = async function(event) {
   if (!isValidSession(event)) return json(401, { success: false, message: 'Unauthorized' });
   try {
     if (event.httpMethod === 'GET') return json(200, { success: true, tags: await getTags() });
     if (event.httpMethod === 'POST') return await createTag(event);
     if (event.httpMethod === 'PATCH') return await updateTag(event);
-    if (event.httpMethod === 'PUT') return await bulkUpdate(event);
+    if (event.httpMethod === 'PUT') { let data; try { data=JSON.parse(event.body||'{}'); } catch { return json(400,{success:false,message:'Invalid JSON.'}); } return data.operation==='locations'?await bulkLocations(event):await bulkUpdate(event); }
     return json(405, { success: false, message: 'Method not allowed' });
   } catch (error) {
     console.error('NFC tags function error:', error);
